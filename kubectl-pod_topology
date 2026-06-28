@@ -13,11 +13,9 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
 import requests
 
 # Load environment variables from the current directory first, then script directory.
@@ -28,60 +26,10 @@ load_dotenv(dotenv_path=WORK_DIR / ".env")
 load_dotenv(dotenv_path=SCRIPT_DIR / ".env.local")
 load_dotenv(dotenv_path=SCRIPT_DIR / ".env")
 
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
-LUMA_API_KEY = os.environ.get("LUMA_API_KEY") or os.environ.get("LUMA_API_TOKEN")
+# Ollama configuration
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:latest")
 
-LUMA_API_URL = "https://agents.lumalabs.ai/v1/generations"
-LUMA_MODEL = "uni-1"
-
-# ---------------------------------------------------------------------------
-# Hardcoded image generation prompt template.
-# Cluster data (ingresses, services, pods) is injected into the placeholders
-# so the visual style stays consistent across every run.
-# ---------------------------------------------------------------------------
-IMAGE_PROMPT_TEMPLATE = """
-Create a clean, technical architecture diagram on a dark navy (#0D1117) background
-showing Kubernetes traffic flow with the following layout:
-
-FLOW DIRECTION: Left to right with labeled arrows
-STYLE: Flat, modern infographic with rounded rectangles and color-coded status badges
-
---- CLUSTER DATA ---
-{cluster_summary}
---- END CLUSTER DATA ---
-
-LAYOUT RULES:
-1. LEFT COLUMN - Internet / External Traffic:
-   - Draw a globe icon labeled "Internet" at the far left.
-
-2. MIDDLE-LEFT COLUMN - Ingress Resources:
-   For each ingress listed above, draw a rectangle labeled with its name and host.
-   Color: Teal (#00BFA5). Show the namespace below the name in smaller text.
-
-3. MIDDLE COLUMN - Services:
-   For each service, draw a rectangle with its name and port(s).
-   Color: Blue (#1565C0). Connect from the matching ingress with a solid arrow.
-
-4. RIGHT COLUMN - Pods:
-   For each pod, draw a rectangle showing name and container image (shortened).
-   Status badge in top-right corner:
-     - Running: solid green circle (#00C853)
-     - Pending:  solid yellow circle (#FFD600)
-     - Failed:   solid red circle (#D50000)
-     - CrashLoopBackOff: blinking red circle (#FF1744)
-     - Unknown:  solid grey circle (#607D8B)
-   Connect from the matching service with a solid arrow.
-
-5. ARROWS: White (#FFFFFF) with arrowheads. Label each arrow with the protocol
-   and port (e.g. "HTTP :80", "HTTPS :443", "TCP :8080").
-
-6. TITLE: "Kubernetes Pod Traffic Topology" in white at the top center, 24 pt bold.
-
-7. LEGEND in bottom-left corner showing all status badge colors.
-
-Keep the diagram clean, no shadows, sans-serif font (Inter or Roboto).
-Image dimensions should feel like a wide 16:9 banner (landscape orientation).
-"""
 
 
 def run_kubectl(args: list[str]) -> dict:
@@ -232,13 +180,11 @@ def filter_resources_for_pod(resources: dict, pod_name: str) -> dict:
     }
 
 
-def analyze_with_openai(resources: dict) -> str:
+def analyze_with_ollama(resources: dict) -> str:
     """
-    Use OpenAI to interpret raw Kubernetes JSON and return a structured,
+    Use Ollama to interpret raw Kubernetes JSON and return a structured,
     human-readable cluster summary describing traffic flow relationships.
     """
-    client = OpenAI(api_key=OPENAI_API_KEY)
-
     # Slim down the payload so we stay within token limits
     slim = {
         "ingresses": [
@@ -301,150 +247,376 @@ def analyze_with_openai(resources: dict) -> str:
         + json.dumps(slim, indent=2)
     )
 
-    print("  Analyzing relationships with OpenAI ...")
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_message},
+    print("  Analyzing relationships with Ollama ...")
+    
+    try:
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": f"{system_prompt}\n\n{user_message}",
+                "stream": False,
+                "temperature": 0.2,
+            },
+            timeout=120
+        )
+        
+        if response.status_code != 200:
+            print(f"ERROR: Ollama request failed with status {response.status_code}")
+            print(response.text)
+            sys.exit(1)
+        
+        result = response.json()
+        return result.get("response", "").strip()
+    
+    except requests.exceptions.ConnectionError:
+        print("ERROR: Could not connect to Ollama at " + OLLAMA_BASE_URL)
+        print("Make sure Ollama is running: ollama serve")
+        sys.exit(1)
+    except Exception as e:
+        print(f"ERROR: Ollama analysis failed: {str(e)}")
+        sys.exit(1)
+
+
+def get_mock_resources(pod_name: str) -> dict:
+    """Return mock Kubernetes resources for testing."""
+    return {
+        "ingresses": [
+            {
+                "metadata": {
+                    "name": "nginx-topology",
+                    "namespace": "default"
+                },
+                "spec": {
+                    "ingressClassName": "nginx",
+                    "rules": [
+                        {
+                            "host": "nginx.localtest.me",
+                            "http": {
+                                "paths": [
+                                    {
+                                        "path": "/",
+                                        "pathType": "Prefix",
+                                        "backend": {
+                                            "service": {
+                                                "name": "nginx-topology",
+                                                "port": {
+                                                    "number": 80
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
         ],
-        max_tokens=2048,
-        temperature=0.2,
+        "services": [
+            {
+                "metadata": {
+                    "name": "nginx-topology",
+                    "namespace": "default"
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "selector": {
+                        "app": "nginx-topology"
+                    },
+                    "ports": [
+                        {
+                            "name": "http",
+                            "port": 80,
+                            "targetPort": 80,
+                            "protocol": "TCP"
+                        }
+                    ]
+                }
+            }
+        ],
+        "pods": [
+            {
+                "metadata": {
+                    "name": f"{pod_name}-65b47b4648-4nktm",
+                    "namespace": "default",
+                    "labels": {
+                        "app": "nginx-topology"
+                    }
+                },
+                "status": {
+                    "phase": "Running",
+                    "conditions": [
+                        {
+                            "type": "Ready",
+                            "status": "True"
+                        }
+                    ],
+                    "containerStatuses": [
+                        {
+                            "state": {
+                                "running": {}
+                            }
+                        }
+                    ]
+                },
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "nginx",
+                            "image": "nginx:1.27-alpine"
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+
+def generate_image_locally(resources: dict, output_path: str) -> None:
+    """
+    Draw a crisp, programmatic Kubernetes topology diagram using matplotlib.
+    No external API or internet connection required.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")  # Non-interactive backend for file output
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import FancyBboxPatch
+    except ImportError:
+        print("ERROR: matplotlib is required. Install it with:")
+        print("  pip install matplotlib Pillow")
+        sys.exit(1)
+
+    ingresses = resources.get("ingresses", [])
+    services  = resources.get("services",  [])
+    pods      = resources.get("pods",      [])
+
+    # ── Colour palette ────────────────────────────────────────────────────────
+    BG      = "#0D1117"
+    TEAL    = "#00BFA5"
+    BLUE    = "#1565C0"
+    POD_BG  = "#1C2B3A"
+    WHITE   = "#FFFFFF"
+    GREY    = "#8B9BB4"
+    LGREY   = "#C0D0E0"
+    STATUS_COLORS = {
+        "Running":           "#00C853",
+        "Pending":           "#FFD600",
+        "Failed":            "#D50000",
+        "CrashLoopBackOff": "#FF1744",
+        "Unknown":           "#607D8B",
+    }
+
+    # ── Figure / axes ─────────────────────────────────────────────────────────
+    fig, ax = plt.subplots(figsize=(16, 9))
+    fig.patch.set_facecolor(BG)
+    ax.set_facecolor(BG)
+    ax.set_xlim(0, 16)
+    ax.set_ylim(0, 9)
+    ax.axis("off")
+
+    # ── Title ─────────────────────────────────────────────────────────────────
+    ax.text(8, 8.6, "Kubernetes Pod Traffic Topology",
+            ha="center", va="center", fontsize=19, fontweight="bold",
+            color=WHITE, fontfamily="DejaVu Sans")
+
+    # ── Column geometry ───────────────────────────────────────────────────────
+    X_INT  = 1.1     # internet globe centre
+    X_ING  = 4.0     # ingress column centre
+    X_SVC  = 7.6     # service column centre
+    X_POD  = 11.8    # pod column centre
+    BW_ING = 2.8
+    BW_SVC = 2.6
+    BW_POD = 3.4
+    BH     = 1.3     # box height
+    PAD    = 0.15    # inner text padding
+
+    # Column header labels
+    for cx, lbl in [(X_ING, "Ingress"), (X_SVC, "Services"), (X_POD, "Pods")]:
+        ax.text(cx, 8.0, lbl, ha="center", va="center",
+                fontsize=10, color=GREY, fontweight="bold")
+
+    # ── Helper: evenly space items vertically ─────────────────────────────────
+    def vcenter(count, span=5.8, mid=4.1):
+        if count == 0:
+            return []
+        gap = min(span / count, BH + 0.6)
+        top = mid + (count - 1) * gap / 2
+        return [top - i * gap for i in range(count)]
+
+    # ── Helper: draw a rounded rectangle with multi-line text ─────────────────
+    def draw_box(cx, cy, bw, bh, colour, lines, badge=None):
+        x, y = cx - bw / 2, cy - bh / 2
+        patch = FancyBboxPatch(
+            (x + 0.04, y + 0.04), bw - 0.08, bh - 0.08,
+            boxstyle="round,pad=0.12",
+            facecolor=colour, edgecolor=WHITE, linewidth=1.2,
+            alpha=0.92, zorder=3
+        )
+        ax.add_patch(patch)
+        n = len(lines)
+        step = min(0.30, (bh - 2 * PAD) / max(n, 1))
+        top  = cy + (n - 1) * step / 2
+        for i, (text, fs, bold) in enumerate(lines):
+            ax.text(cx, top - i * step, text,
+                    ha="center", va="center",
+                    fontsize=fs, fontweight="bold" if bold else "normal",
+                    color=WHITE if bold else LGREY,
+                    zorder=4, clip_on=True)
+        if badge:
+            dot = plt.Circle(
+                (cx + bw / 2 - 0.28, cy + bh / 2 - 0.24),
+                0.16, color=badge, zorder=5
+            )
+            ax.add_patch(dot)
+
+    # ── Helper: draw an arrow with a label ────────────────────────────────────
+    def arrow(x0, y0, x1, y1, lbl=""):
+        ax.annotate("",
+                    xy=(x1, y1), xytext=(x0, y0),
+                    arrowprops=dict(arrowstyle="-|>", color=WHITE,
+                                   lw=1.6, mutation_scale=14),
+                    zorder=2)
+        if lbl:
+            mx, my = (x0 + x1) / 2, (y0 + y1) / 2 + 0.18
+            ax.text(mx, my, lbl, ha="center", va="bottom",
+                    fontsize=6.5, color=GREY, zorder=4)
+
+    # ── Internet globe ────────────────────────────────────────────────────────
+    globe = plt.Circle((X_INT, 4.1), 0.62,
+                       facecolor="#102040", edgecolor=WHITE,
+                       linewidth=1.2, zorder=3)
+    ax.add_patch(globe)
+    # Simple grid lines to evoke a globe
+    for dy in (-0.25, 0, 0.25):
+        ax.plot([X_INT - 0.55, X_INT + 0.55], [4.1 + dy, 4.1 + dy],
+                color=GREY, lw=0.5, zorder=4)
+    ax.plot([X_INT, X_INT], [4.1 - 0.62, 4.1 + 0.62], color=GREY, lw=0.5, zorder=4)
+    ellipse = plt.matplotlib.patches.Ellipse(
+        (X_INT, 4.1), 0.55, 1.24, facecolor="none",
+        edgecolor=GREY, lw=0.5, zorder=4
     )
+    ax.add_patch(ellipse)
+    ax.text(X_INT, 3.25, "Internet", ha="center", va="center",
+            fontsize=8.5, color=GREY, zorder=4)
 
-    return response.choices[0].message.content.strip()
+    # ── Ingress boxes ─────────────────────────────────────────────────────────
+    ing_ys = vcenter(len(ingresses))
+    for idx, ing in enumerate(ingresses):
+        name = ing.get("metadata", {}).get("name", "ingress")
+        ns   = ing.get("metadata", {}).get("namespace", "default")
+        hosts = [r.get("host", "") for r in ing.get("spec", {}).get("rules", []) if r.get("host")]
+        host  = hosts[0] if hosts else "—"
+        draw_box(X_ING, ing_ys[idx], BW_ING, BH, TEAL, [
+            (name[:26],              9.0, True),
+            (f"ns: {ns}",           7.5, False),
+            (host[:30],              7.5, False),
+        ])
 
+    # ── Service boxes ─────────────────────────────────────────────────────────
+    svc_ys = vcenter(len(services))
+    for idx, svc in enumerate(services):
+        name  = svc.get("metadata", {}).get("name", "service")
+        ns    = svc.get("metadata", {}).get("namespace", "default")
+        stype = svc.get("spec", {}).get("type", "ClusterIP")
+        ports = svc.get("spec", {}).get("ports", [])
+        pstr  = ", ".join(f":{p.get('port','?')}" for p in ports) or ":80"
+        draw_box(X_SVC, svc_ys[idx], BW_SVC, BH, BLUE, [
+            (name[:24],              9.0, True),
+            (stype,                  7.5, False),
+            (pstr,                   7.5, False),
+        ])
 
-def generate_image_with_luma(cluster_summary: str, output_path: str) -> None:
-    """
-    Build the final image prompt with the cluster summary injected, then call
-    the Luma AI image generation API (UNI-1 model) and save the result.
-    """
-    final_prompt = IMAGE_PROMPT_TEMPLATE.format(cluster_summary=cluster_summary)
+    # ── Pod boxes ─────────────────────────────────────────────────────────────
+    pod_ys = vcenter(len(pods))
+    for idx, pod in enumerate(pods):
+        name  = pod.get("metadata", {}).get("name", "pod")
+        phase = pod.get("status", {}).get("phase", "Unknown")
+        conts = pod.get("spec", {}).get("containers", [])
+        image = conts[0].get("image", "unknown") if conts else "unknown"
+        image_short = image.split("/")[-1]  # strip registry prefix
+        # Detect CrashLoopBackOff
+        for cs in pod.get("status", {}).get("containerStatuses", []):
+            if cs.get("state", {}).get("waiting", {}).get("reason") == "CrashLoopBackOff":
+                phase = "CrashLoopBackOff"
+        badge = STATUS_COLORS.get(phase, STATUS_COLORS["Unknown"])
+        name_short = (name[:28] + "…") if len(name) > 29 else name
+        draw_box(X_POD, pod_ys[idx], BW_POD, BH, POD_BG, [
+            (name_short,             8.0, True),
+            (image_short[:30],       7.0, False),
+            (phase,                  7.0, False),
+        ], badge=badge)
 
-    headers = {
-        "Authorization": f"Bearer {LUMA_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "prompt": final_prompt,
-        "model": LUMA_MODEL,
-        "type": "image",
-        "aspect_ratio": "16:9",
-    }
+    # ── Arrows ────────────────────────────────────────────────────────────────
+    # Internet → each Ingress
+    for iy in ing_ys:
+        arrow(X_INT + 0.65, 4.1, X_ING - BW_ING / 2, iy, "HTTPS")
 
-    print("  Submitting image generation request to Luma AI (UNI-1) ...")
-    response = requests.post(LUMA_API_URL, headers=headers, json=payload, timeout=60)
-    if response.status_code >= 400:
-        print("ERROR: Luma API request failed.")
-        print(response.text)
-        sys.exit(1)
+    # Ingress → matching Services
+    for i, ing in enumerate(ingresses):
+        bnames = extract_ingress_service_names(ing)
+        ing_ns = ing.get("metadata", {}).get("namespace", "")
+        for j, svc in enumerate(services):
+            if (svc.get("metadata", {}).get("name") in bnames
+                    and svc.get("metadata", {}).get("namespace") == ing_ns):
+                ports = svc.get("spec", {}).get("ports", [{}])
+                port  = ports[0].get("port", 80) if ports else 80
+                arrow(X_ING + BW_ING / 2, ing_ys[i],
+                      X_SVC - BW_SVC / 2, svc_ys[j], f"HTTP:{port}")
 
-    generation = response.json()
-    generation_id = generation.get("id") or generation.get("generation_id")
-    if not generation_id:
-        print("ERROR: Luma response did not include a generation id.")
-        print(json.dumps(generation, indent=2))
-        sys.exit(1)
+    # Service → matching Pods
+    for j, svc in enumerate(services):
+        sel     = svc.get("spec", {}).get("selector", {})
+        svc_ns  = svc.get("metadata", {}).get("namespace", "")
+        ports   = svc.get("spec", {}).get("ports", [{}])
+        port    = ports[0].get("port", 80) if ports else 80
+        for k, pod in enumerate(pods):
+            if (selector_matches_pod(sel, pod.get("metadata", {}).get("labels", {}))
+                    and pod.get("metadata", {}).get("namespace") == svc_ns):
+                arrow(X_SVC + BW_SVC / 2, svc_ys[j],
+                      X_POD - BW_POD / 2, pod_ys[k], f"TCP:{port}")
 
-    print(f"  Generation ID: {generation_id}")
-    print("  Waiting for Luma AI to render the image ", end="", flush=True)
+    # ── Legend ────────────────────────────────────────────────────────────────
+    lx, ly = 0.35, 1.55
+    ax.text(lx, ly + 0.30, "Status:", ha="left", va="center",
+            fontsize=7.5, color=GREY, fontweight="bold")
+    items = [("Running", "#00C853"), ("Pending", "#FFD600"),
+             ("Failed",  "#D50000"), ("CrashLoopBackOff", "#FF1744"),
+             ("Unknown", "#607D8B")]
+    for m, (lbl, col) in enumerate(items):
+        dot = plt.Circle((lx + 0.13, ly - m * 0.28), 0.09, color=col, zorder=4)
+        ax.add_patch(dot)
+        ax.text(lx + 0.30, ly - m * 0.28, lbl, ha="left", va="center",
+                fontsize=6.5, color=GREY, zorder=4)
 
-    def extract_status(payload: dict) -> str:
-        return str(
-            payload.get("state")
-            or payload.get("status")
-            or payload.get("phase")
-            or ""
-        ).lower()
-
-    def extract_image_url(payload: dict):
-        assets = payload.get("assets")
-        if isinstance(assets, dict):
-            for key in ("image", "image_url", "url"):
-                value = assets.get(key)
-                if value:
-                    return value
-
-        for key in ("image_url", "url", "output_url"):
-            value = payload.get(key)
-            if value:
-                return value
-
-        output = payload.get("output")
-        if isinstance(output, list) and output:
-            first = output[0]
-            if isinstance(first, dict):
-                for key in ("image", "image_url", "url"):
-                    value = first.get(key)
-                    if value:
-                        return value
-            elif isinstance(first, str):
-                return first
-
-        return None
-
-    status_url = f"{LUMA_API_URL}/{generation_id}"
-    max_wait_seconds = 300
-    poll_interval = 5
-    elapsed = 0
-    generation_result = generation
-
-    while elapsed < max_wait_seconds:
-        time.sleep(poll_interval)
-        elapsed += poll_interval
-        print(".", end="", flush=True)
-
-        status_response = requests.get(status_url, headers=headers, timeout=60)
-        if status_response.status_code >= 400:
-            print(f"\nERROR: Luma status request failed ({status_response.status_code}).")
-            print(status_response.text)
-            sys.exit(1)
-
-        generation_result = status_response.json()
-        status = extract_status(generation_result)
-
-        if status in {"completed", "succeeded", "success", "done", "finished"}:
-            print(" done!")
-            break
-        if status in {"failed", "error", "cancelled", "canceled"}:
-            print(f"\nERROR: Luma image generation failed: {generation_result}")
-            sys.exit(1)
-    else:
-        print(f"\nERROR: Timed out after {max_wait_seconds}s waiting for Luma AI.")
-        sys.exit(1)
-
-    image_url = extract_image_url(generation_result)
-    if not image_url:
-        print("ERROR: Could not find image URL in Luma response.")
-        print(json.dumps(generation_result, indent=2))
-        sys.exit(1)
-
-    print(f"  Downloading image from Luma ...")
-    img_response = requests.get(image_url, timeout=60)
-    img_response.raise_for_status()
-
+    # ── Save ──────────────────────────────────────────────────────────────────
     output_file = Path(output_path)
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_bytes(img_response.content)
-
+    plt.tight_layout(pad=0)
+    plt.savefig(str(output_file), dpi=150, bbox_inches="tight",
+                facecolor=BG, edgecolor="none")
+    plt.close(fig)
     print(f"  Image saved to: {output_file.resolve()}")
 
 
 def validate_env():
-    """Ensure required environment variables are present."""
-    missing = []
-    if not OPENAI_API_KEY:
-        missing.append("OPENAI_API_KEY")
-    if not LUMA_API_KEY:
-        missing.append("LUMA_API_KEY or LUMA_API_TOKEN")
-    if missing:
-        print("ERROR: The following environment variables are not set:")
-        for key in missing:
-            print(f"  - {key}")
-        print("\nCreate a .env.local or .env file in the plugin directory with these keys.")
-        print("See .env.example for the expected format.")
+    """Ensure Ollama is running and accessible."""
+    print("  Validating connection to Ollama ...")
+    try:
+        # Check if Ollama is accessible
+        response = requests.get(OLLAMA_BASE_URL, timeout=5)
+        if response.status_code == 200:
+            print(f"  Ollama connection successful: {OLLAMA_BASE_URL}")
+        else:
+            print(f"  WARNING: Ollama returned status code {response.status_code}")
+    except requests.exceptions.ConnectionError:
+        print(f"ERROR: Could not connect to Ollama at {OLLAMA_BASE_URL}")
+        print("Please ensure Ollama is installed and running.")
+        print("You can start it with: ollama serve")
+        print("And make sure you have pulled a model, e.g.: ollama pull llama3.2")
         sys.exit(1)
+
 
 
 def main():
@@ -457,7 +629,8 @@ def main():
     )
     parser.add_argument(
         "pod_name",
-        help="Target pod name (exact name or prefix).",
+        nargs="?",
+        help="Target pod name (exact name or prefix). Required unless running with --mock.",
     )
     parser.add_argument(
         "--namespace", "-n",
@@ -469,50 +642,68 @@ def main():
         default="pod-topology.png",
         help="Output file path for the generated image (default: pod-topology.png).",
     )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Run in mock mode using sample resources to test the Ollama & Pollinations integration without a live Kubernetes cluster.",
+    )
 
     args = parser.parse_args()
 
+    # In normal mode, pod_name is required
+    if not args.mock and not args.pod_name:
+        parser.error("the following arguments are required: pod_name (unless running with --mock)")
+
     print("\n=== kubectl pod-topology ===\n")
 
-    # Step 1: Validate API keys
+    # Step 1: Validate connection to Ollama
     validate_env()
 
-    # Step 2: Gather Kubernetes resources
-    print(f"[1/3] Gathering cluster resources (namespace: {args.namespace}) ...")
-    resources = gather_cluster_resources(args.namespace)
+    # Step 2 & 3: Gather & filter resources
+    if args.mock:
+        print("[1/3] Using mock Kubernetes resources for testing ...")
+        resources = get_mock_resources(args.pod_name or "nginx-topology")
+        print(
+            f"      Found {len(resources['ingresses'])} ingress(es), "
+            f"{len(resources['services'])} service(s), "
+            f"{len(resources['pods'])} pod(s)."
+        )
+    else:
+        print(f"[1/3] Gathering cluster resources (namespace: {args.namespace}) ...")
+        resources = gather_cluster_resources(args.namespace)
 
-    # Step 3: Filter resources for the selected pod
-    print(f"[2/3] Building topology for pod: {args.pod_name} ...")
-    resources = filter_resources_for_pod(resources, args.pod_name)
+        print(f"[2/3] Building topology for pod: {args.pod_name} ...")
+        resources = filter_resources_for_pod(resources, args.pod_name)
 
-    total = (
-        len(resources["ingresses"])
-        + len(resources["services"])
-        + len(resources["pods"])
-    )
-    print(
-        f"      Found {len(resources['ingresses'])} ingress(es), "
-        f"{len(resources['services'])} service(s), "
-        f"{len(resources['pods'])} pod(s)."
-    )
+        total = (
+            len(resources["ingresses"])
+            + len(resources["services"])
+            + len(resources["pods"])
+        )
+        print(
+            f"      Found {len(resources['ingresses'])} ingress(es), "
+            f"{len(resources['services'])} service(s), "
+            f"{len(resources['pods'])} pod(s)."
+        )
 
-    if total == 0:
-        print("WARNING: No resources found. Make sure your kubeconfig is set correctly.")
+        if total == 0:
+            print("WARNING: No resources found. Make sure your kubeconfig is set correctly.")
 
-    # Step 4: Analyze with OpenAI
-    print("\n[3/4] Analyzing traffic flow with OpenAI ...")
-    cluster_summary = analyze_with_openai(resources)
+    # Step 4: Analyze with Ollama
+    print("\n[3/4] Analyzing traffic flow with Ollama ...")
+    cluster_summary = analyze_with_ollama(resources)
 
     print("\n--- Cluster Traffic Summary ---")
     print(cluster_summary)
     print("-------------------------------\n")
 
-    # Step 5: Generate image with Luma AI
-    print("[4/4] Generating topology image with Luma AI UNI-1 ...")
-    generate_image_with_luma(cluster_summary, args.output)
+    # Step 5: Generate diagram locally with matplotlib
+    print("[4/4] Generating topology diagram locally ...")
+    generate_image_locally(resources, args.output)
 
     print("\n=== Done! ===")
     print(f"Topology image: {Path(args.output).resolve()}\n")
+
 
 
 if __name__ == "__main__":

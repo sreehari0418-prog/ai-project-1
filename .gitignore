@@ -10,5 +10,6 @@ generated_images/
 *.png
 *.jpg
 *.jpeg
+!topology-result.png
 venv/
 .venv/
